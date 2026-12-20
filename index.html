@@ -508,6 +508,131 @@ p{margin:0;min-height:1.5em;font-size:14px;text-align:center;overflow-wrap:anywh
       return new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM', iv:bytes(cfg.iv)}, key, bytes(el('data').textContent.trim())));
     } catch(e) { throw fail(BAD_CODE); }
   }
+  /* Pola do wpisywania liczb przy suwakach „Wielkość" i „Obrót" - dopisane po odszyfrowaniu generatora.
+     Nie zmienia generatora: znajduje suwaki po etykiecie i dokłada obok pole liczbowe zsynchronizowane z suwakiem. */
+  function klwWpisywanie(){
+    const TARGETS = ['wielkość', 'obrót'];
+    const pairs = new WeakMap();
+    const norm = s => (s || '').replace(/\s+/g, ' ').trim().normalize('NFC');
+    const rangesIn = el => el.querySelectorAll('input[type=range]').length;
+    const rawMin = r => r.min !== '' ? +r.min : 0;
+    const rawMax = r => r.max !== '' ? +r.max : 100;
+    const fmt = x => String(+x.toFixed(4));
+
+    function labelEl(r){
+      if (r.id) { try { const l = document.querySelector('label[for="' + CSS.escape(r.id) + '"]'); if (l) return l; } catch (e) {} }
+      const own = r.closest('label');
+      if (own && rangesIn(own) === 1) return own;
+      const prev = r.previousElementSibling;
+      if (prev && !prev.matches('input,select,textarea,button') && !rangesIn(prev)) return prev;
+      const par = r.parentElement;
+      if (par && rangesIn(par) === 1) return par;
+      return null;
+    }
+
+    function copyLook(num){
+      num.style.cssText = 'flex:0 0 auto;width:76px;min-width:0;margin:0;padding:6px 8px;font:inherit;color:#fff;background:#080b1a;border:1px solid #3a4272;border-radius:4px';
+      const ref = document.querySelector('input[type=number]:not([data-klw-num]),input[type=text]:not([data-klw-num])');
+      if (!ref) return;
+      if (ref.className) num.className = ref.className;
+      const cs = getComputedStyle(ref);
+      num.style.backgroundColor = cs.backgroundColor;
+      num.style.color = cs.color;
+      num.style.fontFamily = cs.fontFamily;
+      num.style.fontSize = cs.fontSize;
+      num.style.borderRadius = cs.borderTopLeftRadius;
+      num.style.borderColor = cs.borderTopColor;
+    }
+
+    function makePair(r, key, lab){
+      const wrap = document.createElement('div');
+      wrap.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;width:100%';
+      const num = document.createElement('input');
+      num.type = 'number';
+      num.step = 'any';
+      num.setAttribute('data-klw-num', key);
+      num.setAttribute('aria-label', key === 'obrót' ? 'Obrót - wpisz wartość' : 'Wielkość - wpisz wartość');
+      num.inputMode = 'decimal';
+      copyLook(num);
+      const unit = document.createElement('span');
+      unit.style.cssText = 'flex:0 0 auto;min-width:1ch;opacity:.75';
+      r.parentNode.insertBefore(wrap, r);
+      wrap.append(r, num, unit);
+      r.style.flex = '1 1 120px';
+      r.style.minWidth = '120px';
+      const p = { r, num, unit, lab, key, scale: 1 };
+
+      /* zdarzenia pola nie mają wychodzić poza pole (np. Delete nie może ukryć zaznaczonego elementu) */
+      ['keydown', 'keyup', 'keypress', 'input', 'change'].forEach(t => num.addEventListener(t, e => e.stopPropagation()));
+
+      const fire = (...types) => types.forEach(t => r.dispatchEvent(new Event(t, { bubbles: true })));
+      const typed = () => { const v = parseFloat(num.value); return Number.isFinite(v) ? v : null; };
+      const inRange = v => v >= rawMin(r) * p.scale - 1e-9 && v <= rawMax(r) * p.scale + 1e-9;
+      const setRaw = v => { r.value = String(Math.min(rawMax(r), Math.max(rawMin(r), v / p.scale))); };
+      let timer = 0;
+      const commit = () => {
+        clearTimeout(timer);
+        const v = typed();
+        if (v === null) { refresh(p, true); return; }
+        setRaw(v);
+        fire('input', 'change');
+        refresh(p, true);
+      };
+      num.addEventListener('input', () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => { const v = typed(); if (v !== null && inRange(v)) { setRaw(v); fire('input'); } }, 150);
+      });
+      num.addEventListener('change', commit);
+      num.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); commit(); num.select(); } });
+      num.addEventListener('focus', () => num.select());
+      return p;
+    }
+
+    function refresh(p, force){
+      const { r, num, unit } = p;
+      if (!r.isConnected) return;
+      const txt = p.lab.isConnected ? p.lab.textContent : '';
+      const m = txt.match(/(-?\d+(?:[.,]\d+)?)\s*%/);
+      const rv = parseFloat(r.value);
+      if (m && rv) {
+        const q = parseFloat(m[1].replace(',', '.')) / rv;
+        if (Math.abs(q - 100) < 2) p.scale = 100; else if (Math.abs(q - 1) < 0.02) p.scale = 1;
+      }
+      const hidden = r.hidden || getComputedStyle(r).display === 'none';
+      num.style.display = unit.style.display = hidden ? 'none' : '';
+      num.disabled = r.disabled;
+      num.min = fmt(rawMin(r) * p.scale);
+      num.max = fmt(rawMax(r) * p.scale);
+      unit.textContent = m ? '%' : (p.key === 'obrót' ? '°' : '');
+      if (Number.isFinite(rv) && (force || document.activeElement !== num)) {
+        const s = fmt(rv * p.scale);
+        if (num.value !== s) num.value = s;
+      }
+    }
+
+    function sync(){
+      for (const r of document.querySelectorAll('input[type=range]')) {
+        let p = pairs.get(r);
+        if (!p) {
+          const lab = labelEl(r);
+          if (!lab) continue;
+          const t = norm(lab.textContent).toLowerCase();
+          const key = TARGETS.find(k => t.startsWith(k));
+          if (!key) continue;
+          p = makePair(r, key, lab);
+          pairs.set(r, p);
+        }
+        refresh(p);
+      }
+    }
+
+    let queued = false;
+    const schedule = () => { if (queued) return; queued = true; requestAnimationFrame(() => { queued = false; try { sync(); } catch (e) { console.warn('KLW pola liczbowe:', e); } }); };
+    new MutationObserver(schedule).observe(document, { childList: true, subtree: true });
+    setInterval(schedule, 400);
+    schedule();
+  }
+
   let busy = false;
   el('show').onchange = () => { pass.type = el('show').checked ? 'text' : 'password'; };
   if (!(window.crypto && crypto.subtle)) { say('Ta przeglądarka nie może tu odszyfrować generatora. Otwórz plik z dysku w aktualnej przeglądarce.'); go.disabled = true; }
@@ -528,6 +653,7 @@ p{margin:0;min-height:1.5em;font-size:14px;text-align:center;overflow-wrap:anywh
     const code = [...page.querySelectorAll('script')].map(s => { s.remove(); return s.textContent; });
     document.replaceChild(document.adoptNode(page.documentElement), document.documentElement);
     for (const text of code) { const s = document.createElement('script'); s.textContent = text; document.body.append(s); }
+    try { klwWpisywanie(); } catch (e) { console.warn('KLW pola liczbowe:', e); }
   };
 })({"db":"https://miniaturki-7c9c2-default-rtdb.europe-west1.firebasedatabase.app","min":12,"iv":"OwvR4rJVIBjrb7lI"});
 </script>
